@@ -1,32 +1,14 @@
 use colored::Colorize;
 use simpleargs::SimpleArgs;
 use std::{
-    collections::HashMap, env, fs, path::PathBuf, process::exit, thread, time::Duration,
+    collections::HashMap, env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::exit,
+    sync::atomic::{AtomicU8, Ordering},
+    thread,
+    time::Duration,
 };
-
-const ASAR_ATTEMPTS: u32 = 5;
-
-fn run_asar_with_retry(dir: PathBuf, args: Vec<String>, step_name: &str) -> bool {
-    for attempt in 1..=ASAR_ATTEMPTS {
-        // WeMod/Wand can respawn (autostart/watchdog/game launcher) and grab
-        // the DLLs we are about to overwrite; kill them before every attempt.
-        processes::kill_wemod_processes();
-
-        if asar::run(dir.clone(), args.clone()) {
-            return true;
-        }
-
-        if attempt < ASAR_ATTEMPTS {
-            println!(
-                "{} failed (files may still be locked by another process); retrying... ({}/{})",
-                step_name, attempt, ASAR_ATTEMPTS
-            );
-            thread::sleep(Duration::from_millis(1000));
-        }
-    }
-
-    false
-}
 
 use crate::patches::patch_index_js;
 
@@ -41,14 +23,200 @@ mod processes;
 mod updates;
 mod versions;
 
-fn patch(extracted_resource_dir: PathBuf, opts: &HashMap<String, String>) -> std::io::Result<()> {
+const USAGE: &str = "\
+Usage: wemod-pro-unlocker.exe [OPTIONS]
+
+Options:
+  --wemod-dir <path>         Wand/WeMod install directory
+                             (default: %LOCALAPPDATA%\\Wand, then %LOCALAPPDATA%\\WeMod)
+  --wemod-version <version>  Version to patch, e.g. 12.41.1 (default: latest installed)
+  --account <json>           Custom account metadata override
+  --creator                  Enable creator mode
+  --no-update, --offline     Skip checking for unlocker updates
+  --pause                    Always wait for Enter before exiting
+  --no-pause                 Never wait for Enter before exiting (for scripts)
+  -v, --version              Print the unlocker version and exit
+  -h, --help                 Print this help and exit";
+
+/// Bare `--flag` switches that take no value. `simpleargs` treats every `--name`
+/// as an option that consumes the following argument, so these are handled
+/// separately and removed before the remaining args are parsed.
+const BARE_SWITCHES: &[&str] = &["--help", "--pause", "--no-pause", "--version"];
+
+/// Boolean flags that may be written as `--flag` or `-flag`. The double-dash
+/// form is rewritten to `-flag` so `simpleargs` sees it as a flag instead of an
+/// option that swallows the next argument.
+const BOOLEAN_FLAGS: &[&str] = &["creator", "no-update", "offline"];
+
+const PAUSE_AUTO: u8 = 0;
+const PAUSE_ALWAYS: u8 = 1;
+const PAUSE_NEVER: u8 = 2;
+
+static PAUSE_MODE: AtomicU8 = AtomicU8::new(PAUSE_AUTO);
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliSwitches {
+    help: bool,
+    version: bool,
+    pause: bool,
+    no_pause: bool,
+}
+
+/// Splits out the bare switches (`--help`, `--pause`, ...) and returns the
+/// remaining arguments for `simpleargs`. Single-dash forms (`-h`, `-pause`, ...)
+/// are recognised too.
+fn split_switches(args: Vec<String>) -> (CliSwitches, Vec<String>) {
+    let mut switches = CliSwitches::default();
+    let mut rest = Vec::with_capacity(args.len());
+
+    for (i, arg) in args.into_iter().enumerate() {
+        if i == 0 {
+            rest.push(arg);
+            continue;
+        }
+        let name = arg.trim_start_matches('-').trim_start_matches('/');
+        let is_dash = arg.starts_with('-') || arg.starts_with('/');
+        if arg.starts_with("--") && BOOLEAN_FLAGS.contains(&name) {
+            rest.push(format!("-{}", name));
+            continue;
+        }
+        let is_bare_double = BARE_SWITCHES.contains(&arg.as_str());
+        let is_single = is_dash && !arg.starts_with("--");
+
+        if is_bare_double || is_single {
+            match name {
+                "h" | "help" | "?" => switches.help = true,
+                "v" | "version" => switches.version = true,
+                "pause" => switches.pause = true,
+                "no-pause" => switches.no_pause = true,
+                _ => {
+                    rest.push(arg);
+                    continue;
+                }
+            }
+            continue;
+        }
+        rest.push(arg);
+    }
+
+    (switches, rest)
+}
+
+/// Returns the number of processes attached to this console, or `None` if it
+/// cannot be determined. A count of 1 means this process owns a console window
+/// that was created for it (e.g. it was double-clicked in Explorer) and the
+/// window will close as soon as the process exits.
+#[cfg(windows)]
+fn console_process_count() -> Option<u32> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(lp_process_list: *mut u32, dw_process_count: u32) -> u32;
+    }
+
+    let mut pids = [0u32; 4];
+    let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+    if count == 0 {
+        None
+    } else {
+        Some(count)
+    }
+}
+
+#[cfg(not(windows))]
+fn console_process_count() -> Option<u32> {
+    None
+}
+
+fn should_pause(mode: u8, console_processes: Option<u32>) -> bool {
+    match mode {
+        PAUSE_ALWAYS => true,
+        PAUSE_NEVER => false,
+        _ => console_processes == Some(1),
+    }
+}
+
+/// Keeps a freshly spawned console window open so the user can read the output.
+/// Does nothing when running inside an existing terminal (unless `--pause` was
+/// passed) or when `--no-pause` was passed.
+pub fn pause_before_exit() {
+    let _ = std::io::stdout().flush();
+    if !should_pause(PAUSE_MODE.load(Ordering::Relaxed), console_process_count()) {
+        return;
+    }
+    print!("\nPress Enter to exit...");
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stdin().read_line(&mut String::new());
+}
+
+/// Exits immediately without pausing. Used when another process (the updater)
+/// needs this executable to terminate right away.
+pub fn exit_now(code: i32) -> ! {
+    let _ = std::io::stdout().flush();
+    exit(code)
+}
+
+const ASAR_ATTEMPTS: u32 = 5;
+const ASAR_RETRY_DELAY: Duration = Duration::from_millis(1000);
+
+fn run_asar_with_retry(
+    dir: &Path,
+    args: &[String],
+    step_name: &str,
+    process_search_dirs: &[&Path],
+) -> Result<(), String> {
+    let mut last_err = String::new();
+
+    for attempt in 1..=ASAR_ATTEMPTS {
+        // WeMod/Wand can respawn (autostart/watchdog/game launcher) and grab
+        // the DLLs we are about to overwrite; kill them before every attempt.
+        match processes::kill_wemod_processes(process_search_dirs) {
+            Ok(()) => match asar::run(dir.to_path_buf(), args.to_vec()) {
+                Ok(()) => return Ok(()),
+                Err(err) => last_err = err,
+            },
+            Err(err) => last_err = err,
+        }
+
+        if attempt < ASAR_ATTEMPTS {
+            println!(
+                "{} failed (files may still be locked by another process); retrying... ({}/{})",
+                step_name, attempt, ASAR_ATTEMPTS
+            );
+            thread::sleep(ASAR_RETRY_DELAY);
+        }
+    }
+
+    Err(last_err)
+}
+
+fn next_stale_unpack_path(resource_dir: &Path) -> PathBuf {
+    let primary = resource_dir.join("app.asar.unpacked.locked");
+    if !primary.exists() || fs::remove_dir_all(&primary).is_ok() {
+        return primary;
+    }
+
+    for n in 1..=9u32 {
+        let candidate = resource_dir.join(format!("app.asar.unpacked.locked-{}", n));
+        if !candidate.exists() || fs::remove_dir_all(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+
+    resource_dir.join("app.asar.unpacked.locked-9")
+}
+
+fn patch(
+    extracted_resource_dir: PathBuf,
+    opts: &HashMap<String, String>,
+    creator: bool,
+) -> std::io::Result<()> {
     println!("Enabling pro...");
 
     patches::patch_pro_mode(extracted_resource_dir.clone(), &opts);
 
     println!("Done.");
 
-    if opts.contains_key("creator") {
+    if creator {
         println!("Enabling creator mode...");
         patches::patch_creator_mode(extracted_resource_dir.clone());
         println!("Done.");
@@ -69,72 +237,119 @@ fn patch(extracted_resource_dir: PathBuf, opts: &HashMap<String, String>) -> std
     Ok(())
 }
 
-
 pub fn err(msg: String) {
-    println!("{}", msg.red());
-    exit(1);
+    fail(msg)
 }
 
-fn main() -> std::io::Result<()> {
-    if env::consts::OS != "windows" {
-        err(format!("Your OS ({}) is not supported.", env::consts::OS))
+/// Prints an error, keeps the console open if needed, and exits with code 1.
+pub fn fail(msg: String) -> ! {
+    println!("{}", msg.red());
+    pause_before_exit();
+    exit(1)
+}
+
+fn main() {
+    let (switches, args) = split_switches(env::args().collect());
+
+    let mode = if switches.no_pause {
+        PAUSE_NEVER
+    } else if switches.pause {
+        PAUSE_ALWAYS
+    } else {
+        PAUSE_AUTO
+    };
+    PAUSE_MODE.store(mode, Ordering::Relaxed);
+
+    // Keep the window open for unexpected panics too (release builds abort on panic).
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        pause_before_exit();
+    }));
+
+    if switches.help {
+        println!("WeMod Pro Unlocker v{}\n\n{}", VERSION, USAGE);
+        pause_before_exit();
+        return;
     }
 
-    let (_cmds, flags, opts) = SimpleArgs::new(env::args().collect()).parse();
-
-    if flags.contains(&"v".to_string()) {
+    if switches.version {
         println!("{}", VERSION);
-        exit(0);
+        pause_before_exit();
+        return;
     }
+
+    if let Err(e) = run(args) {
+        fail(format!("Error: {}", e));
+    }
+
+    pause_before_exit();
+}
+
+fn run(args: Vec<String>) -> std::io::Result<()> {
+    if env::consts::OS != "windows" {
+        fail(format!("Your OS ({}) is not supported.", env::consts::OS))
+    }
+
+    let (_cmds, flags, opts) = SimpleArgs::new(args).parse();
 
     println!("WeMod Pro Unlocker v{}", VERSION);
 
     updates::check(&flags);
 
-    let wemod_folder = if opts.contains_key("wemod-dir") {
-        PathBuf::from(opts.get("wemod-dir").unwrap())
-    } else {
-        folders::get_wemod_folder()
+    let wemod_folder = match opts.get("wemod-dir") {
+        Some(dir) => PathBuf::from(dir),
+        None => folders::get_wemod_folder().unwrap_or_else(|e| fail(e)),
     };
 
     if !wemod_folder.exists() {
-        err(
+        fail(
             "WeMod is not installed/not found (specify custom install location with --wemod-dir)."
                 .to_string(),
         );
     }
 
-    let wemod_version_folder = if opts.contains_key("wemod-version") {
-        let folder = wemod_folder.join(PathBuf::from(
-            "app-".to_string()
-                + PathBuf::from(opts.get("wemod-version").unwrap())
-                    .file_name()
-                    .unwrap()
-                    .to_str()
-                    .unwrap(),
-        ));
+    let wemod_version_folder = if let Some(version) = opts.get("wemod-version") {
+        let version = version.trim().trim_start_matches("app-");
+        if version.is_empty() || version.contains(['/', '\\']) || version.contains("..") {
+            fail(format!("Invalid --wemod-version value: {:?}", version));
+        }
+        let folder = wemod_folder.join(format!("app-{}", version));
 
-        if !folder.exists() {
-            err("WeMod version specified does not exist.".to_string())
+        if !folder.is_dir() {
+            fail(format!(
+                "WeMod version specified does not exist: {}",
+                folder.display()
+            ))
         }
 
-        wemod_folder.join(folder)
+        folder
     } else {
-        folders::get_latest_app_dir(wemod_folder).expect(
-            "failed to find latest WeMod version. you can manually specify it with --wemod-version",
-        )
+        match folders::get_latest_app_dir(&wemod_folder) {
+            Ok(dir) => dir,
+            Err(e) => fail(format!(
+                "{}. You can manually specify a version with --wemod-version.",
+                e
+            )),
+        }
     };
 
     let resource_dir = wemod_version_folder.join("resources");
     let wemod_version_folder_for_fuse = wemod_version_folder.clone();
+    let process_search_dirs = [
+        wemod_folder.as_path(),
+        wemod_version_folder.as_path(),
+    ];
 
     println!(
         "Attempting to patch WeMod v{}...",
-        versions::get_version_from_path(wemod_version_folder)
+        versions::get_version_from_path(&wemod_version_folder)
     );
 
     println!("Stopping running WeMod/Wand processes...");
-    processes::kill_wemod_processes();
+    if let Err(reason) = processes::kill_wemod_processes(&process_search_dirs) {
+        fail(reason);
+    }
     println!("Done.");
 
     println!("Extracting resources...");
@@ -161,17 +376,17 @@ fn main() -> std::io::Result<()> {
         }
     }
 
-    if !run_asar_with_retry(
-        resource_dir.clone(),
-        vec![
+    if let Err(err) = run_asar_with_retry(
+        &resource_dir,
+        &[
             "extract".to_string(),
             "app.asar".to_string(),
             "app".to_string(),
         ],
         "Extracting resources",
+        &process_search_dirs,
     ) {
-        err("failed to extract resources: app.asar is locked by another process."
-            .to_string());
+        fail(format!("failed to extract resources: {}", err));
     }
 
     println!("Done.");
@@ -194,26 +409,16 @@ fn main() -> std::io::Result<()> {
         );
     }
 
-    patch(extracted_resource_dir.clone(), &opts)?;
+    let creator = flags.iter().any(|f| f == "creator") || opts.contains_key("creator");
+    patch(extracted_resource_dir.clone(), &opts, creator)?;
 
     println!("Repacking resources...");
 
-    // Games injected with WeMod's trainer DLLs (e.g. Dying Light) keep files
-    // inside app.asar.unpacked locked, so packing cannot overwrite them in place.
-    // Renaming a directory works even while its contents are held open, so move
-    // the current app.asar.unpacked aside and let `asar pack` recreate a fresh
-    // one instead; delete the stale copy afterwards (best effort).
-    let mut stale_unpack = resource_dir.join("app.asar.unpacked.locked");
-    if stale_unpack.exists() {
-        let _ = fs::remove_dir_all(&stale_unpack);
-    }
-    for n in 1..=9u32 {
-        if !stale_unpack.exists() {
-            break;
-        }
-        stale_unpack = resource_dir.join(format!("app.asar.unpacked.locked-{}", n));
-    }
-
+    // Games injected with WeMod's trainer DLLs keep files inside app.asar.unpacked
+    // locked, so packing cannot overwrite them in place. Renaming a directory works
+    // even while its contents are held open, so move the current app.asar.unpacked
+    // aside and let `asar pack` recreate a fresh one; delete the stale copy afterwards.
+    let stale_unpack = next_stale_unpack_path(&resource_dir);
     let mut moved_aside = false;
     if unpacked_dir.exists() {
         match fs::rename(&unpacked_dir, &stale_unpack) {
@@ -225,9 +430,9 @@ fn main() -> std::io::Result<()> {
         }
     }
 
-    if !run_asar_with_retry(
-        resource_dir.clone(),
-        vec![
+    if let Err(err) = run_asar_with_retry(
+        &resource_dir,
+        &[
             "pack".to_string(),
             "app".to_string(),
             "app.asar".to_string(),
@@ -235,35 +440,35 @@ fn main() -> std::io::Result<()> {
             "static/unpacked".to_string(),
         ],
         "Repacking resources",
+        &process_search_dirs,
     ) {
         // Restore the original layout before bailing out.
         let _ = fs::remove_dir_all(&unpacked_dir);
         if moved_aside && stale_unpack.exists() {
             let _ = fs::rename(&stale_unpack, &unpacked_dir);
         }
-        err("failed to repack resources: WeMod/Wand files are still locked by another process. Close all WeMod/Wand windows and any games using WeMod mods, then run this tool again."
-            .to_string());
+        fail(format!(
+            "failed to repack resources: {} Close all WeMod/Wand windows and any games using WeMod mods, then run this tool again.",
+            err
+        ));
     }
 
     println!("Done.");
 
-    if moved_aside && stale_unpack.exists() {
-        if fs::remove_dir_all(&stale_unpack).is_err() {
-            println!(
-                "{}",
-                format!(
-                    "Notice: '{}' is kept because its files are still in use (e.g. by a running game like Dying Light). Close the game and delete that folder, or simply run this tool again.",
-                    stale_unpack.display()
-                )
-                .yellow()
-            );
-        }
+    if moved_aside && stale_unpack.exists() && fs::remove_dir_all(&stale_unpack).is_err() {
+        println!(
+            "{}",
+            format!(
+                "Notice: '{}' is kept because its files are still in use (e.g. by a running game). Close the game and delete that folder, or simply run this tool again.",
+                stale_unpack.display()
+            )
+            .yellow()
+        );
     }
 
-    println!("Done.");
-
-    // Give Windows a moment to release handles before patching the binaries.
-    processes::kill_wemod_processes();
+    if let Err(reason) = processes::kill_wemod_processes(&process_search_dirs) {
+        fail(reason);
+    }
 
     // Preserve any original unpacked files if missing after pack
     if unpacked_old.exists() && unpacked_dir.exists() {
@@ -284,9 +489,109 @@ fn main() -> std::io::Result<()> {
 
     println!("Cleaning up...");
 
-    fs::remove_dir_all(extracted_resource_dir).expect("failed to remove extracted resources.");
+    match fs::remove_dir_all(&extracted_resource_dir) {
+        Ok(()) => println!("Done."),
+        Err(e) => println!(
+            "{}",
+            format!(
+                "Warning: failed to remove temporary folder {} ({}). Patching succeeded; you can delete it manually.",
+                extracted_resource_dir.display(),
+                e
+            )
+            .yellow()
+        ),
+    }
 
-    println!("Done.");
+    println!("{}", "WeMod was patched successfully.".green());
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        std::iter::once("wemod-pro-unlocker.exe")
+            .chain(list.iter().copied())
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn split_switches_extracts_bare_flags_without_eating_options() {
+        let (sw, rest) = split_switches(args(&["--pause", "--wemod-dir", "D:\\Wand", "-offline"]));
+        assert!(sw.pause);
+        assert!(!sw.no_pause && !sw.help && !sw.version);
+
+        let (_, flags, opts) = SimpleArgs::new(rest).parse();
+        assert_eq!(opts.get("wemod-dir").map(String::as_str), Some("D:\\Wand"));
+        assert!(flags.contains(&"offline".to_string()));
+    }
+
+    #[test]
+    fn split_switches_recognises_help_version_and_no_pause() {
+        let (sw, rest) = split_switches(args(&["-h", "--no-pause", "-v"]));
+        assert_eq!(
+            sw,
+            CliSwitches {
+                help: true,
+                version: true,
+                pause: false,
+                no_pause: true
+            }
+        );
+        assert_eq!(rest, args(&[]));
+
+        let (sw, _) = split_switches(args(&["--help", "--version"]));
+        assert!(sw.help && sw.version);
+    }
+
+    #[test]
+    fn split_switches_keeps_unrelated_args() {
+        let (sw, rest) = split_switches(args(&["-creator", "--wemod-version", "12.41.1"]));
+        assert_eq!(sw, CliSwitches::default());
+        assert_eq!(rest, args(&["-creator", "--wemod-version", "12.41.1"]));
+    }
+
+    #[test]
+    fn double_dash_boolean_flags_do_not_swallow_next_arg() {
+        let (_, rest) = split_switches(args(&["--creator", "--offline", "--wemod-dir", r"D:\Wand"]));
+        let (_, flags, opts) = SimpleArgs::new(rest).parse();
+        assert!(flags.contains(&"creator".to_string()));
+        assert!(flags.contains(&"offline".to_string()));
+        assert_eq!(opts.get("wemod-dir").map(String::as_str), Some(r"D:\Wand"));
+    }
+
+    #[test]
+    fn pauses_only_for_owned_console_unless_forced() {
+        assert!(should_pause(PAUSE_AUTO, Some(1)));
+        assert!(!should_pause(PAUSE_AUTO, Some(2)));
+        assert!(!should_pause(PAUSE_AUTO, None));
+        assert!(should_pause(PAUSE_ALWAYS, Some(3)));
+        assert!(should_pause(PAUSE_ALWAYS, None));
+        assert!(!should_pause(PAUSE_NEVER, Some(1)));
+    }
+
+    #[test]
+    fn next_stale_unpack_path_uses_and_cleans_primary_slot() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wmpu-stale-test-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let expected = dir.join("app.asar.unpacked.locked");
+        assert_eq!(next_stale_unpack_path(&dir), expected);
+
+        fs::create_dir_all(&expected).unwrap();
+        fs::write(expected.join("old.dll"), b"stale").unwrap();
+        assert_eq!(next_stale_unpack_path(&dir), expected);
+        assert!(!expected.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
