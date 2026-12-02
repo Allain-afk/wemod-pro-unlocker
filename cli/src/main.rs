@@ -1,6 +1,32 @@
 use colored::Colorize;
 use simpleargs::SimpleArgs;
-use std::{collections::HashMap, env, fs, path::PathBuf, process::exit};
+use std::{
+    collections::HashMap, env, fs, path::PathBuf, process::exit, thread, time::Duration,
+};
+
+const ASAR_ATTEMPTS: u32 = 5;
+
+fn run_asar_with_retry(dir: PathBuf, args: Vec<String>, step_name: &str) -> bool {
+    for attempt in 1..=ASAR_ATTEMPTS {
+        // WeMod/Wand can respawn (autostart/watchdog/game launcher) and grab
+        // the DLLs we are about to overwrite; kill them before every attempt.
+        processes::kill_wemod_processes();
+
+        if asar::run(dir.clone(), args.clone()) {
+            return true;
+        }
+
+        if attempt < ASAR_ATTEMPTS {
+            println!(
+                "{} failed (files may still be locked by another process); retrying... ({}/{})",
+                step_name, attempt, ASAR_ATTEMPTS
+            );
+            thread::sleep(Duration::from_millis(1000));
+        }
+    }
+
+    false
+}
 
 use crate::patches::patch_index_js;
 
@@ -135,14 +161,18 @@ fn main() -> std::io::Result<()> {
         }
     }
 
-    asar::run(
+    if !run_asar_with_retry(
         resource_dir.clone(),
         vec![
             "extract".to_string(),
             "app.asar".to_string(),
             "app".to_string(),
         ],
-    );
+        "Extracting resources",
+    ) {
+        err("failed to extract resources: app.asar is locked by another process."
+            .to_string());
+    }
 
     println!("Done.");
 
@@ -168,7 +198,34 @@ fn main() -> std::io::Result<()> {
 
     println!("Repacking resources...");
 
-    asar::run(
+    // Games injected with WeMod's trainer DLLs (e.g. Dying Light) keep files
+    // inside app.asar.unpacked locked, so packing cannot overwrite them in place.
+    // Renaming a directory works even while its contents are held open, so move
+    // the current app.asar.unpacked aside and let `asar pack` recreate a fresh
+    // one instead; delete the stale copy afterwards (best effort).
+    let mut stale_unpack = resource_dir.join("app.asar.unpacked.locked");
+    if stale_unpack.exists() {
+        let _ = fs::remove_dir_all(&stale_unpack);
+    }
+    for n in 1..=9u32 {
+        if !stale_unpack.exists() {
+            break;
+        }
+        stale_unpack = resource_dir.join(format!("app.asar.unpacked.locked-{}", n));
+    }
+
+    let mut moved_aside = false;
+    if unpacked_dir.exists() {
+        match fs::rename(&unpacked_dir, &stale_unpack) {
+            Ok(_) => moved_aside = true,
+            Err(err) => println!(
+                "could not set aside app.asar.unpacked ({}); packing in place.",
+                err
+            ),
+        }
+    }
+
+    if !run_asar_with_retry(
         resource_dir.clone(),
         vec![
             "pack".to_string(),
@@ -177,9 +234,36 @@ fn main() -> std::io::Result<()> {
             "--unpack-dir".to_string(),
             "static/unpacked".to_string(),
         ],
-    );
+        "Repacking resources",
+    ) {
+        // Restore the original layout before bailing out.
+        let _ = fs::remove_dir_all(&unpacked_dir);
+        if moved_aside && stale_unpack.exists() {
+            let _ = fs::rename(&stale_unpack, &unpacked_dir);
+        }
+        err("failed to repack resources: WeMod/Wand files are still locked by another process. Close all WeMod/Wand windows and any games using WeMod mods, then run this tool again."
+            .to_string());
+    }
 
     println!("Done.");
+
+    if moved_aside && stale_unpack.exists() {
+        if fs::remove_dir_all(&stale_unpack).is_err() {
+            println!(
+                "{}",
+                format!(
+                    "Notice: '{}' is kept because its files are still in use (e.g. by a running game like Dying Light). Close the game and delete that folder, or simply run this tool again.",
+                    stale_unpack.display()
+                )
+                .yellow()
+            );
+        }
+    }
+
+    println!("Done.");
+
+    // Give Windows a moment to release handles before patching the binaries.
+    processes::kill_wemod_processes();
 
     // Preserve any original unpacked files if missing after pack
     if unpacked_old.exists() && unpacked_dir.exists() {
