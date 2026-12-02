@@ -19,6 +19,7 @@ const GENERIC_EXE_NAMES: &[&str] = &["update.exe", "squirrel.exe", "createdump.e
 
 const MAX_KILL_ATTEMPTS: usize = 10;
 const RETRY_DELAY: Duration = Duration::from_millis(200);
+const POST_KILL_SETTLE_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfo {
@@ -31,13 +32,18 @@ pub struct ProcessInfo {
 pub fn kill_wemod_processes(search_dirs: &[&Path]) -> Result<(), String> {
     let discovered_exes = collect_exe_names(search_dirs);
     let mut last_error: Option<String> = None;
+    let mut killed_any = false;
 
     for _ in 0..MAX_KILL_ATTEMPTS {
         let targets = find_matching_processes(search_dirs, &discovered_exes);
         if targets.is_empty() {
+            if killed_any {
+                thread::sleep(POST_KILL_SETTLE_DELAY);
+            }
             return Ok(());
         }
 
+        killed_any = true;
         for proc_info in &targets {
             if let Err(err) = terminate_process_tree(proc_info.pid) {
                 last_error = Some(err);
@@ -49,6 +55,9 @@ pub fn kill_wemod_processes(search_dirs: &[&Path]) -> Result<(), String> {
 
     let remaining = find_matching_processes(search_dirs, &discovered_exes);
     if remaining.is_empty() {
+        if killed_any {
+            thread::sleep(POST_KILL_SETTLE_DELAY);
+        }
         return Ok(());
     }
 

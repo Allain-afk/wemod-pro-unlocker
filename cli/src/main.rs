@@ -1,12 +1,13 @@
 use colored::Colorize;
 use simpleargs::SimpleArgs;
 use std::{
-    collections::HashMap,
-    env, fs,
+    collections::HashMap, env, fs,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::exit,
     sync::atomic::{AtomicU8, Ordering},
+    thread,
+    time::Duration,
 };
 
 use crate::patches::patch_index_js;
@@ -154,6 +155,56 @@ pub fn exit_now(code: i32) -> ! {
     exit(code)
 }
 
+const ASAR_ATTEMPTS: u32 = 5;
+const ASAR_RETRY_DELAY: Duration = Duration::from_millis(1000);
+
+fn run_asar_with_retry(
+    dir: &Path,
+    args: &[String],
+    step_name: &str,
+    process_search_dirs: &[&Path],
+) -> Result<(), String> {
+    let mut last_err = String::new();
+
+    for attempt in 1..=ASAR_ATTEMPTS {
+        // WeMod/Wand can respawn (autostart/watchdog/game launcher) and grab
+        // the DLLs we are about to overwrite; kill them before every attempt.
+        match processes::kill_wemod_processes(process_search_dirs) {
+            Ok(()) => match asar::run(dir.to_path_buf(), args.to_vec()) {
+                Ok(()) => return Ok(()),
+                Err(err) => last_err = err,
+            },
+            Err(err) => last_err = err,
+        }
+
+        if attempt < ASAR_ATTEMPTS {
+            println!(
+                "{} failed (files may still be locked by another process); retrying... ({}/{})",
+                step_name, attempt, ASAR_ATTEMPTS
+            );
+            thread::sleep(ASAR_RETRY_DELAY);
+        }
+    }
+
+    Err(last_err)
+}
+
+fn next_stale_unpack_path(resource_dir: &Path) -> PathBuf {
+    let primary = resource_dir.join("app.asar.unpacked.locked");
+    if !primary.exists() || fs::remove_dir_all(&primary).is_ok() {
+        return primary;
+    }
+
+    for n in 1..=9u32 {
+        let candidate = resource_dir.join(format!("app.asar.unpacked.locked-{}", n));
+        if !candidate.exists() || fs::remove_dir_all(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+
+    resource_dir.join("app.asar.unpacked.locked-9")
+}
+
 fn patch(
     extracted_resource_dir: PathBuf,
     opts: &HashMap<String, String>,
@@ -285,6 +336,10 @@ fn run(args: Vec<String>) -> std::io::Result<()> {
 
     let resource_dir = wemod_version_folder.join("resources");
     let wemod_version_folder_for_fuse = wemod_version_folder.clone();
+    let process_search_dirs = [
+        wemod_folder.as_path(),
+        wemod_version_folder.as_path(),
+    ];
 
     println!(
         "Attempting to patch WeMod v{}...",
@@ -292,9 +347,7 @@ fn run(args: Vec<String>) -> std::io::Result<()> {
     );
 
     println!("Stopping running WeMod/Wand processes...");
-    if let Err(reason) =
-        processes::kill_wemod_processes(&[&wemod_folder, &wemod_version_folder_for_fuse])
-    {
+    if let Err(reason) = processes::kill_wemod_processes(&process_search_dirs) {
         fail(reason);
     }
     println!("Done.");
@@ -323,14 +376,18 @@ fn run(args: Vec<String>) -> std::io::Result<()> {
         }
     }
 
-    asar::run(
-        resource_dir.clone(),
-        vec![
+    if let Err(err) = run_asar_with_retry(
+        &resource_dir,
+        &[
             "extract".to_string(),
             "app.asar".to_string(),
             "app".to_string(),
         ],
-    );
+        "Extracting resources",
+        &process_search_dirs,
+    ) {
+        fail(format!("failed to extract resources: {}", err));
+    }
 
     println!("Done.");
 
@@ -357,18 +414,61 @@ fn run(args: Vec<String>) -> std::io::Result<()> {
 
     println!("Repacking resources...");
 
-    asar::run(
-        resource_dir.clone(),
-        vec![
+    // Games injected with WeMod's trainer DLLs keep files inside app.asar.unpacked
+    // locked, so packing cannot overwrite them in place. Renaming a directory works
+    // even while its contents are held open, so move the current app.asar.unpacked
+    // aside and let `asar pack` recreate a fresh one; delete the stale copy afterwards.
+    let stale_unpack = next_stale_unpack_path(&resource_dir);
+    let mut moved_aside = false;
+    if unpacked_dir.exists() {
+        match fs::rename(&unpacked_dir, &stale_unpack) {
+            Ok(_) => moved_aside = true,
+            Err(err) => println!(
+                "could not set aside app.asar.unpacked ({}); packing in place.",
+                err
+            ),
+        }
+    }
+
+    if let Err(err) = run_asar_with_retry(
+        &resource_dir,
+        &[
             "pack".to_string(),
             "app".to_string(),
             "app.asar".to_string(),
             "--unpack-dir".to_string(),
             "static/unpacked".to_string(),
         ],
-    );
+        "Repacking resources",
+        &process_search_dirs,
+    ) {
+        // Restore the original layout before bailing out.
+        let _ = fs::remove_dir_all(&unpacked_dir);
+        if moved_aside && stale_unpack.exists() {
+            let _ = fs::rename(&stale_unpack, &unpacked_dir);
+        }
+        fail(format!(
+            "failed to repack resources: {} Close all WeMod/Wand windows and any games using WeMod mods, then run this tool again.",
+            err
+        ));
+    }
 
     println!("Done.");
+
+    if moved_aside && stale_unpack.exists() && fs::remove_dir_all(&stale_unpack).is_err() {
+        println!(
+            "{}",
+            format!(
+                "Notice: '{}' is kept because its files are still in use (e.g. by a running game). Close the game and delete that folder, or simply run this tool again.",
+                stale_unpack.display()
+            )
+            .yellow()
+        );
+    }
+
+    if let Err(reason) = processes::kill_wemod_processes(&process_search_dirs) {
+        fail(reason);
+    }
 
     // Preserve any original unpacked files if missing after pack
     if unpacked_old.exists() && unpacked_dir.exists() {
@@ -471,5 +571,27 @@ mod tests {
         assert!(should_pause(PAUSE_ALWAYS, Some(3)));
         assert!(should_pause(PAUSE_ALWAYS, None));
         assert!(!should_pause(PAUSE_NEVER, Some(1)));
+    }
+
+    #[test]
+    fn next_stale_unpack_path_uses_and_cleans_primary_slot() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wmpu-stale-test-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let expected = dir.join("app.asar.unpacked.locked");
+        assert_eq!(next_stale_unpack_path(&dir), expected);
+
+        fs::create_dir_all(&expected).unwrap();
+        fs::write(expected.join("old.dll"), b"stale").unwrap();
+        assert_eq!(next_stale_unpack_path(&dir), expected);
+        assert!(!expected.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
